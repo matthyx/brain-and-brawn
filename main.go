@@ -20,10 +20,12 @@ import (
 
 // LocalClient implements the acp.Client interface
 type LocalClient struct {
-	Name      string
-	terminals map[string]*terminalSession
-	mu        sync.Mutex
-	lastText  string
+	Name           string
+	terminals      map[string]*terminalSession
+	mu             sync.Mutex
+	lastText       string
+	charCount      int
+	firstChunkTime time.Time // Track time to first response chunk
 }
 
 type terminalSession struct {
@@ -92,6 +94,10 @@ func (c *LocalClient) SessionUpdate(ctx context.Context, params acp.SessionNotif
 			fmt.Print(text)
 			c.mu.Lock()
 			c.lastText += text
+			c.charCount += len(text)
+			if c.firstChunkTime.IsZero() {
+				c.firstChunkTime = time.Now()
+			}
 			c.mu.Unlock()
 		}
 	} else if u.AgentThoughtChunk != nil {
@@ -108,7 +114,7 @@ func (c *LocalClient) SessionUpdate(ctx context.Context, params acp.SessionNotif
 		fmt.Printf("%s%s%s ⏳\n", ColorGray+ColorBold, toolCall.Title, ColorReset)
 		activeAgent = "" // Reset header for next output
 	} else if u.ToolCallUpdate != nil {
-		// 5. Tool updates - only show errors, not completed status
+		// 5. Tool updates - show errors for debugging
 		update := u.ToolCallUpdate
 		if update.Status != nil {
 			status := *update.Status
@@ -117,7 +123,7 @@ func (c *LocalClient) SessionUpdate(ctx context.Context, params acp.SessionNotif
 			}
 			if status == "error" || status == "failed" {
 				printHeader("")
-				fmt.Printf("❌ %s failed\n", update.ToolCallId)
+				fmt.Printf("❌ %s failed (status: %s)\n", update.ToolCallId, status)
 				activeAgent = ""
 			}
 		}
@@ -136,19 +142,23 @@ func (c *LocalClient) RequestPermission(ctx context.Context, params acp.RequestP
 }
 
 func (c *LocalClient) ReadTextFile(ctx context.Context, params acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
+	log.Printf("%s📖 Reading %s%s\n", ColorGray, params.Path, ColorReset)
 	content, err := os.ReadFile(params.Path)
 	if err != nil {
+		log.Printf("%s❌ Read failed for %s: %v%s\n", ColorRed, params.Path, err, ColorReset)
 		return acp.ReadTextFileResponse{}, fmt.Errorf("failed to read file '%s': %w", params.Path, err)
 	}
-	return acp.ReadTextFileResponse{
-		Content: string(content),
-	}, nil
+	log.Printf("%s✅ Read successful for %s (%d bytes)%s\n", ColorGreen, params.Path, len(content), ColorReset)
+	return acp.ReadTextFileResponse{Content: string(content)}, nil
 }
 
 func (c *LocalClient) WriteTextFile(ctx context.Context, params acp.WriteTextFileRequest) (acp.WriteTextFileResponse, error) {
+	log.Printf("%s📝 Writing %d bytes to %s%s\n", ColorGray, len(params.Content), params.Path, ColorReset)
 	if err := os.WriteFile(params.Path, []byte(params.Content), 0644); err != nil {
+		log.Printf("%s❌ Write failed for %s: %v%s\n", ColorRed, params.Path, err, ColorReset)
 		return acp.WriteTextFileResponse{}, fmt.Errorf("failed to write file '%s': %w", params.Path, err)
 	}
+	log.Printf("%s✅ Write successful for %s%s\n", ColorGreen, params.Path, ColorReset)
 	return acp.WriteTextFileResponse{}, nil
 }
 
@@ -298,6 +308,7 @@ func startAgent(ctx context.Context, name string, cmd *exec.Cmd) (*AgentConnecti
 	initCtx, initCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer initCancel()
 
+	initStart := time.Now()
 	_, err = conn.Initialize(initCtx, acp.InitializeRequest{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		ClientCapabilities: acp.ClientCapabilities{
@@ -314,8 +325,7 @@ func startAgent(ctx context.Context, name string, cmd *exec.Cmd) (*AgentConnecti
 		}
 		return nil, fmt.Errorf("%s: failed to initialize: %w", name, err)
 	}
-
-	// Silent connection - only show errors
+	log.Printf("%s⏱️ %s initialized in %v%s\n", ColorGray, name, time.Since(initStart).Round(time.Millisecond), ColorReset)
 
 	// Create Session with timeout
 	sessionCtx, sessionCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -327,6 +337,7 @@ func startAgent(ctx context.Context, name string, cmd *exec.Cmd) (*AgentConnecti
 		cwd = "."
 	}
 
+	sessionStart := time.Now()
 	sessionResult, err := conn.NewSession(sessionCtx, acp.NewSessionRequest{
 		Cwd:        cwd,
 		McpServers: []acp.McpServer{},
@@ -337,6 +348,7 @@ func startAgent(ctx context.Context, name string, cmd *exec.Cmd) (*AgentConnecti
 		}
 		return nil, fmt.Errorf("%s: failed to create session: %w", name, err)
 	}
+	log.Printf("%s⏱️ %s session created in %v%s\n", ColorGray, name, time.Since(sessionStart).Round(time.Millisecond), ColorReset)
 
 	return &AgentConnection{
 		Conn:      conn,
@@ -426,19 +438,38 @@ func cleanupAgent(conn *AgentConnection) {
 	}
 }
 
-func promptWithRetry(ctx context.Context, conn *acp.ClientSideConnection, sessionID acp.SessionId, prompt string, agentName string) error {
+func promptWithRetry(ctx context.Context, conn *acp.ClientSideConnection, sessionID acp.SessionId, prompt string, agentName string, client *LocalClient) error {
 	for attempt := 1; attempt <= DefaultRetryAttempts; attempt++ {
 		timeoutCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
 		defer cancel()
 
+		client.mu.Lock()
+		client.charCount = 0
+		client.firstChunkTime = time.Time{}
+		client.mu.Unlock()
+
+		startTime := time.Now()
 		_, err := conn.Prompt(timeoutCtx, acp.PromptRequest{
 			SessionId: sessionID,
 			Prompt: []acp.ContentBlock{
 				acp.TextBlock(prompt),
 			},
 		})
+		elapsed := time.Since(startTime)
 
 		if err == nil {
+			client.mu.Lock()
+			charCount := client.charCount
+			timeToFirstChunk := time.Duration(0)
+			if !client.firstChunkTime.IsZero() {
+				timeToFirstChunk = client.firstChunkTime.Sub(startTime)
+			}
+			client.mu.Unlock()
+
+			throughput := float64(charCount) / elapsed.Seconds()
+			log.Printf("%s⏱️ %s completed in %v (%.0f B, ~%.0f B/s, first chunk: %v)%s\n",
+				ColorGray, agentName, elapsed.Round(time.Millisecond),
+				charCount, throughput, timeToFirstChunk.Round(time.Millisecond), ColorReset)
 			return nil
 		}
 
@@ -447,9 +478,9 @@ func promptWithRetry(ctx context.Context, conn *acp.ClientSideConnection, sessio
 		}
 
 		if errors.Is(err, context.DeadlineExceeded) {
-			log.Printf("%s⚠️ %s timeout (attempt %d/%d), retrying...%s\n", ColorYel, agentName, attempt, DefaultRetryAttempts, ColorReset)
+			log.Printf("%s⚠️ %s timeout after %v (attempt %d/%d), retrying...%s\n", ColorYel, agentName, elapsed.Round(time.Millisecond), attempt, DefaultRetryAttempts, ColorReset)
 		} else {
-			log.Printf("%s⚠️ %s error (attempt %d/%d): %v%s\n", ColorYel, agentName, attempt, DefaultRetryAttempts, err, ColorReset)
+			log.Printf("%s⚠️ %s error after %v (attempt %d/%d): %v%s\n", ColorYel, agentName, elapsed.Round(time.Millisecond), attempt, DefaultRetryAttempts, err, ColorReset)
 		}
 
 		if attempt < DefaultRetryAttempts {
@@ -475,15 +506,17 @@ func (o *Orchestrator) HandleWorkflow(ctx context.Context, input string) {
 	fmt.Printf("\n%s%s 🧠 Planning...%s\n", ColorCyan, ColorBold, ColorReset)
 	activeAgent = ""
 
-	planPrompt := "Plan this task: " + input + ". \n" +
-		"Keep it simple and concise. " +
-		"IMPORTANT: Do NOT implement any code changes. " +
-		"Only create a detailed implementation plan in a file named 'implementation_plan.md'."
+	planPrompt := "Plan: " + input + "\n" +
+		"Create file: implementation_plan.md\n" +
+		"DO NOT implement code - only plan.\n" +
+		"Keep plan brief and actionable."
 
-	if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, planPrompt, "Gemini (Planning)"); err != nil {
+	planStart := time.Now()
+	if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, planPrompt, "Gemini (Planning)", o.Copilot.Client); err != nil {
 		log.Printf("%s❌ Gemini planning failed: %v%s\n", ColorRed, err, ColorReset)
 		return
 	}
+	log.Printf("%s⏱️ Planning phase took %v%s\n", ColorGray, time.Since(planStart).Round(time.Millisecond), ColorReset)
 
 	fmt.Println()
 
@@ -501,10 +534,12 @@ func (o *Orchestrator) HandleWorkflow(ctx context.Context, input string) {
 
 		codePrompt := "Read 'implementation_plan.md' created by the planner. Implement the plan exactly as described."
 
-		if err := promptWithRetry(ctx, o.Cerebras.Conn, o.Cerebras.SessionID, codePrompt, "Cerebras (Coding)"); err != nil {
+		codingStart := time.Now()
+		if err := promptWithRetry(ctx, o.Cerebras.Conn, o.Cerebras.SessionID, codePrompt, "Cerebras (Coding)", o.Cerebras.Client); err != nil {
 			log.Printf("%s❌ Cerebras generation failed: %v%s\n", ColorRed, err, ColorReset)
 			return
 		}
+		log.Printf("%s⏱️ Coding phase took %v%s\n", ColorGray, time.Since(codingStart).Round(time.Millisecond), ColorReset)
 
 		fmt.Println()
 
@@ -520,10 +555,12 @@ func (o *Orchestrator) HandleWorkflow(ctx context.Context, input string) {
 			"If there are issues, describe them and say 'FIX_NEEDED'. " +
 			"If everything is correct, say 'SUCCESS'."
 
-		if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, reviewPrompt, "Gemini (Review)"); err != nil {
+		reviewStart := time.Now()
+		if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, reviewPrompt, "Gemini (Review)", o.Copilot.Client); err != nil {
 			log.Printf("%s❌ Gemini review failed: %v%s\n", ColorRed, err, ColorReset)
 			return
 		}
+		log.Printf("%s⏱️ Review phase took %v%s\n", ColorGray, time.Since(reviewStart).Round(time.Millisecond), ColorReset)
 
 		o.Copilot.Client.mu.Lock()
 		reviewText := o.Copilot.Client.lastText
@@ -540,7 +577,7 @@ func (o *Orchestrator) HandleWorkflow(ctx context.Context, input string) {
 		// Update the plan with feedback
 		updatePrompt := "Based on your review, update 'implementation_plan.md' to address the issues found: " + reviewText
 
-		if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, updatePrompt, "Gemini (Plan Update)"); err != nil {
+		if err := promptWithRetry(ctx, o.Copilot.Conn, o.Copilot.SessionID, updatePrompt, "Gemini (Plan Update)", o.Copilot.Client); err != nil {
 			log.Printf("%s❌ Failed to update plan: %v%s\n", ColorRed, err, ColorReset)
 			return
 		}
